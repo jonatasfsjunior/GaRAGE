@@ -65,6 +65,8 @@ class MeshData:
         tuple[float, float],
         tuple[float, float],
     ]
+    child_index: int | None = None
+    attachment_bone_index: int | None = None
 
 @dataclass(frozen=True)
 class WFTBone:
@@ -315,13 +317,23 @@ def parse_skeleton_bones(
             5,
             cpu,
             f"bone {index} parent record",
-            nullable=False,
+            nullable=(index == 0),
         )
-        expected_parent_record = records_offset + parents[index] * BONE_RECORD_SIZE
-        if parent_record != expected_parent_record:
-            raise WFTError(
-                f"Bone {index} parent pointer disagrees with the parent table"
+
+        if index == 0:
+            if parents[index] != 0:
+                raise WFTError("Skeleton root must be bone 0")
+            if parent_record is not None:
+                raise WFTError("Root bone parent pointer must be null")
+        else:
+            expected_parent_record = (
+                records_offset + parents[index] * BONE_RECORD_SIZE
             )
+            if parent_record != expected_parent_record:
+                raise WFTError(
+                    f"Bone {index} parent pointer disagrees with "
+                    "the parent table"
+                )
 
         local_position = struct.unpack_from(
             "<3f", checked_span(cpu, record_offset + 0x20, 12, "local position")
@@ -448,6 +460,8 @@ def parse_geometry(
     geometry_offset: int,
     name: str,
     lod_index: int,
+    child_index: int | None = None,
+    attachment_bone_index: int | None = None,
 ) -> MeshData:
     checked_span(cpu, geometry_offset, 0x48, f"{name} geometry record")
 
@@ -570,6 +584,8 @@ def parse_geometry(
         indices=indices,
         matrix_palette=palette,
         bounds=bounds,
+        child_index=child_index,
+        attachment_bone_index=attachment_bone_index,
     )
 
 
@@ -620,6 +636,8 @@ def parse_drawable(
                         geometry_offset,
                         mesh_name,
                         lod_index,
+                        child_index=child_index,
+                        attachment_bone_index=bone_index,
                     )
                 )
 

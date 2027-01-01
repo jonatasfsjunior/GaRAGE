@@ -37,9 +37,16 @@ class IMPORT_SCENE_OT_gta_iv_wdr(GaRAGEImporter, bpy.types.Operator):
         default=True,
     )
 
+    import_armature: BoolProperty(
+        name="Import Armature",
+        description="Create a Blender armature from the WDR skeleton",
+        default=True,
+    )
+
     def draw(self, context):
         self.layout.prop(self, "import_normals")
         self.layout.prop(self, "import_skin_weights")
+        self.layout.prop(self, "import_armature")
 
     def import_file(self, context) -> str:
         asset = WDRParser.from_file(self.filepath).parse()
@@ -48,5 +55,6 @@ class IMPORT_SCENE_OT_gta_iv_wdr(GaRAGEImporter, bpy.types.Operator):
             parent=context.scene.collection,
             import_normals=self.import_normals,
             import_skin_weights=self.import_skin_weights,
+            import_armature=self.import_armature,
         )
         return f"Imported {len(asset.geometries)} geometries into {collection.name}"

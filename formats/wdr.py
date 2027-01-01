@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import struct
+import math
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -16,6 +17,7 @@ GEOMETRY_VTABLE = bytes.fromhex("F4 48 6B 00")
 
 SUPPORTED_VERTEX_STRIDES = {36, 52, 60}
 MAX_COLLECTION_ITEMS = 65535
+WDR_BONE_RECORD_SIZE = 0xE0
 
 
 class WDRParseError(BinaryReadError):
@@ -34,12 +36,15 @@ class WDRVertex:
 
 @dataclass(frozen=True)
 class WDRBone:
-    """A skeleton bone identified by its stable file index and tag."""
+    """One named WDR skeleton bone with its bind-pose transforms."""
 
     index: int
     parent_index: int
     tag_id: int
     name: str
+    local_position: tuple[float, float, float]
+    local_rotation: tuple[float, float, float, float]
+    global_position: tuple[float, float, float]
 
 
 @dataclass(frozen=True)
@@ -217,12 +222,20 @@ class WDRParser:
         )
 
     def _parse_skeleton(self, pointer: int) -> WDRSkeleton:
-        """Decode bone parents and tags while preserving file bone order."""
+        """Decode named bones, hierarchy, tags, and bind-pose transforms."""
         skeleton_offset = self._cpu_offset(pointer, 0x38, "skeleton")
+        if skeleton_offset + 0x38 > self.cpu_size:
+            raise WDRParseError("Skeleton header extends beyond the CPU segment")
+
         bone_count = self._u16(skeleton_offset + 0x14)
         if bone_count == 0 or bone_count > MAX_COLLECTION_ITEMS:
             raise WDRParseError(f"Invalid skeleton bone count: {bone_count}")
 
+        records_offset = self._cpu_offset(
+            self._u32(skeleton_offset),
+            bone_count * WDR_BONE_RECORD_SIZE,
+            "skeleton bone records",
+        )
         parent_offset = self._cpu_offset(
             self._u32(skeleton_offset + 0x04),
             bone_count * 4,
@@ -234,35 +247,124 @@ class WDRParser:
             "skeleton bone tag table",
         )
 
+        if records_offset + bone_count * WDR_BONE_RECORD_SIZE > self.cpu_size:
+            raise WDRParseError("Bone records extend beyond the CPU segment")
+
         parents = tuple(
             self._u32(parent_offset + index * 4)
             for index in range(bone_count)
         )
         if any(parent >= bone_count for parent in parents):
-            raise WDRParseError("Skeleton parent table contains an invalid bone index")
+            raise WDRParseError(
+                "Skeleton parent table contains an invalid bone index"
+            )
 
         tags_by_index: list[int | None] = [None] * bone_count
         for entry_index in range(bone_count):
             entry_offset = tag_table_offset + entry_index * 4
             tag_id = self._u16(entry_offset)
             bone_index = self._u16(entry_offset + 2)
+
             if bone_index >= bone_count or tags_by_index[bone_index] is not None:
-                raise WDRParseError("Skeleton bone tag table is not a bone-index map")
+                raise WDRParseError(
+                    "Skeleton bone tag table is not a bone-index map"
+                )
             tags_by_index[bone_index] = tag_id
 
         if any(tag is None for tag in tags_by_index):
-            raise WDRParseError("Skeleton bone tag table does not cover every bone")
-
-        bones = tuple(
-            WDRBone(
-                index=index,
-                parent_index=parent,
-                tag_id=tags_by_index[index],
-                name=f"Bone_{index:03d}",
+            raise WDRParseError(
+                "Skeleton bone tag table does not cover every bone"
             )
-            for index, parent in enumerate(parents)
-        )
-        return WDRSkeleton(bones=bones)
+
+        bones: list[WDRBone] = []
+
+        for index in range(bone_count):
+            record_offset = records_offset + index * WDR_BONE_RECORD_SIZE
+
+            name_offset = self._cpu_offset(
+                self._u32(record_offset),
+                1,
+                f"bone {index} name",
+            )
+            if name_offset >= self.cpu_size:
+                raise WDRParseError(f"Bone {index} name is outside the CPU segment")
+
+            name_end = self.data.find(b"\0", name_offset, self.cpu_size)
+            if name_end < 0:
+                raise WDRParseError(f"Bone {index} name is not null-terminated")
+
+            try:
+                name = self.data[name_offset:name_end].decode("ascii")
+            except UnicodeDecodeError as exc:
+                raise WDRParseError(f"Bone {index} name is not ASCII") from exc
+
+            packed_index_tag = self._u32(record_offset + 0x14)
+            record_index = packed_index_tag & 0xFFFF
+            tag_id = packed_index_tag >> 16
+
+            if record_index != index:
+                raise WDRParseError(
+                    f"Bone record {index} stores index {record_index}"
+                )
+            if tag_id != tags_by_index[index]:
+                raise WDRParseError(
+                    f"Bone {index} tag disagrees with the skeleton tag table"
+                )
+
+            parent_pointer = self._u32(record_offset + 0x10)
+            if index == 0:
+                if parents[index] != 0 or parent_pointer != 0:
+                    raise WDRParseError(
+                        "Skeleton root must have a null parent pointer"
+                    )
+            else:
+                expected_parent_offset = (
+                    records_offset + parents[index] * WDR_BONE_RECORD_SIZE
+                )
+                expected_parent_pointer = 0x50000000 | expected_parent_offset
+                if parent_pointer != expected_parent_pointer:
+                    raise WDRParseError(
+                        f"Bone {index} parent pointer disagrees with "
+                        "the parent table"
+                    )
+
+            local_position = struct.unpack_from(
+                "<3f", self.data, record_offset + 0x20
+            )
+            local_rotation = struct.unpack_from(
+                "<4f", self.data, record_offset + 0x40
+            )
+            global_position = struct.unpack_from(
+                "<3f", self.data, record_offset + 0x60
+            )
+
+            values = (*local_position, *local_rotation, *global_position)
+            if not all(math.isfinite(value) for value in values):
+                raise WDRParseError(
+                    f"Bone {index} contains a non-finite transform"
+                )
+
+            quaternion_length = math.sqrt(
+                sum(value * value for value in local_rotation)
+            )
+            if abs(quaternion_length - 1.0) > 1e-3:
+                raise WDRParseError(
+                    f"Bone {index} quaternion is not normalized"
+                )
+
+            bones.append(
+                WDRBone(
+                    index=index,
+                    parent_index=parents[index],
+                    tag_id=tag_id,
+                    name=name,
+                    local_position=local_position,
+                    local_rotation=local_rotation,
+                    global_position=global_position,
+                )
+            )
+
+        return WDRSkeleton(bones=tuple(bones))
 
     def _parse_geometry(
         self,
