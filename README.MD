@@ -1,6 +1,8 @@
-# 🚗 GaRAGE IV
+# GaRAGE
 
-**Native GTA IV asset importing for Blender.**
+![GaRAGE](/GaRAGE.png)
+
+**GTA IV editing and creation toolkit for Blender.**
 
 ![Blender 5.3+](https://img.shields.io/badge/Blender-5.3%2B-orange?logo=blender&logoColor=white)
 ![Status](https://img.shields.io/badge/status-early%20development-yellow)
@@ -9,7 +11,7 @@
 GaRAGE IV is a Blender add-on for working directly with Grand Theft Auto IV resources. It reads native game files without requiring intermediate model conversions.
 
 ## ✨ Features
-
+![GaRAGE Features](/GaRAGE.gif)
 ### Available
 
 - **WDR import** — supported mesh attributes, including normals, UVs, vertex colors and tangents where present in the vertex layout.
